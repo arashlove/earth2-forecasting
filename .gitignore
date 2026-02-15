@@ -1,0 +1,26 @@
+# Outputs
+outputs/
+runs/
+*.zarr/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual env
+.venv/
+venv/
+env/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Earth2Studio / Hugging Face cache (optional; remove if you want to track cache path)
+# .cache/
