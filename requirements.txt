@@ -3,3 +3,4 @@ requests>=2.28.0
 numpy>=1.22.0
 xarray>=2023.1.0
 earth2studio[data]>=0.12
+matplotlib>=3.6.0

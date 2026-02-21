@@ -59,12 +59,13 @@ def download_era5_arco(t: datetime) -> xr.DataArray:
 
 def save_fcn_input_npy(da: xr.DataArray, out_path: Path) -> None:
     """
-    Save input in the format NIM expects: float32 with a batch dimension.
-    NIM quickstart shape is typically: (1, 73, 721, 1440) or (1, 1, 73, 721, 1440)
-    depending on the service. We save (1, 73, 721, 1440) by default.
+    Save input in the format NIM expects: float32, shape (1, 1, 73, 721, 1440).
+    Dimensions: (batch size, lead time, variables, latitudes, longitudes) per API docs.
+    ARCO may return extra leading dims (e.g. time); we squeeze to (C, H, W) then add batch and lead time.
     """
-    arr = da.to_numpy().astype("float32")  # (C, H, W)
-    arr = arr[None, ...]  # (B, C, H, W)
+    arr = da.to_numpy().astype("float32")
+    arr = squeeze_to_spatial_3d(arr)  # -> (C, H, W)
+    arr = arr[None, None, ...]  # -> (1, 1, C, H, W)
     np.save(out_path, arr)
     print(f"[ok] wrote input: {out_path}  shape={arr.shape} dtype={arr.dtype}")
 
@@ -77,8 +78,9 @@ def call_nim_infer(
     out_tar: Path,
     timeout_s: int = 1800,
 ) -> None:
-    """POST to NIM /v1/infer."""
+    """POST to NIM /v1/infer (blocking; response saved as tar)."""
     endpoint = nim_url.rstrip("/") + "/v1/infer"
+    headers = {"accept": "application/x-tar"}
     with input_npy.open("rb") as f:
         files = {"input_array": f}
         data = {
@@ -86,10 +88,61 @@ def call_nim_infer(
             "simulation_length": str(simulation_length),
         }
         print(f"[run] POST {endpoint}  steps={simulation_length}")
-        resp = requests.post(endpoint, files=files, data=data, timeout=timeout_s)
+        resp = requests.post(
+            endpoint, files=files, data=data, headers=headers, timeout=timeout_s
+        )
         resp.raise_for_status()
         out_tar.write_bytes(resp.content)
     print(f"[ok] saved forecast tar: {out_tar}  bytes={out_tar.stat().st_size}")
+
+
+def call_nim_infer_stream(
+    nim_url: str,
+    input_npy: Path,
+    input_time_utc: datetime,
+    simulation_length: int,
+    out_dir: Path,
+    timeout_s: int = 1800,
+) -> list[Path]:
+    """
+    POST to NIM /v1/infer with stream=True; extract each .npy to out_dir as it arrives.
+    Returns list of extracted .npy paths. Does not write a tar file.
+    """
+    endpoint = nim_url.rstrip("/") + "/v1/infer"
+    headers = {"accept": "application/x-tar"}
+    ensure_dir(out_dir)
+    data = {
+        "input_time": input_time_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "simulation_length": str(simulation_length),
+    }
+    print(f"[run] POST {endpoint}  steps={simulation_length} (streaming)")
+    with input_npy.open("rb") as f:
+        files = {"input_array": f}
+        resp = requests.post(
+            endpoint,
+            files=files,
+            data=data,
+            headers=headers,
+            timeout=timeout_s,
+            stream=True,
+        )
+        resp.raise_for_status()
+        with tarfile.open(fileobj=resp.raw, mode="r|") as tar_stream:
+            extracted = []
+            for member in tar_stream:
+                if not member.isfile():
+                    continue
+                buf = tar_stream.extractfile(member)
+                if buf is None:
+                    continue
+                content = buf.read()
+                out_path = out_dir / Path(member.name).name
+                out_path.write_bytes(content)
+                extracted.append(out_path)
+                print(f"     received {out_path.name}")
+    npy_files = sorted(out_dir.glob("*.npy"))
+    print(f"[ok] extracted {len(npy_files)} npy files to {out_dir}")
+    return npy_files
 
 
 def extract_tar_bytes(tar_path: Path, out_dir: Path) -> list[Path]:
@@ -109,6 +162,12 @@ def squeeze_to_spatial_3d(arr: np.ndarray) -> np.ndarray:
     while arr.ndim > 3 and arr.shape[0] == 1:
         arr = arr[0]
     return arr
+
+
+def ensure_nim_input_shape(arr: np.ndarray) -> np.ndarray:
+    """Return array with shape (1, 1, 73, 721, 1440) for NIM. Handles old (1,1,1,...) or (1,73,...) etc."""
+    arr = squeeze_to_spatial_3d(arr)
+    return arr[None, None, ...].astype(np.float32)
 
 
 def ensure_lat_lon_layout(arr: np.ndarray) -> np.ndarray:
@@ -171,11 +230,41 @@ def standard_lat_lon_025() -> tuple[np.ndarray, np.ndarray]:
     return lat, lon
 
 
+def _save_forecast_plot(out_dir: Path, workdir: Path, steps: int) -> None:
+    """Plot first channel at lead 0/6/12/18h into workdir/forecast_plot.png."""
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("[warn] matplotlib not installed; skipping --plot")
+        return
+    n_plots = min(4, steps + 1)
+    fig, axes = plt.subplots(2, 2)
+    axes = axes.flatten()
+    for i in range(n_plots):
+        hour = i * 6
+        arr = load_forecast_step(out_dir, hour)
+        # First channel (e.g. 10m wind component or similar)
+        field = arr[0]
+        axes[i].set_title(f"Lead time: {hour}h")
+        axes[i].imshow(field, vmin=-10, vmax=10, cmap="coolwarm")
+    for j in range(n_plots, 4):
+        axes[j].set_visible(False)
+    plt.tight_layout()
+    out_path = workdir / "forecast_plot.png"
+    fig.savefig(out_path, dpi=100)
+    plt.close(fig)
+    print(f"[ok] saved plot: {out_path}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(
         description="1-day FCN3 forecast via NIM with ERA5 initial + terminal verification."
     )
-    p.add_argument("--t0", default="2025-01-01T00:00:00Z", help="Initial time (UTC ISO).")
+    p.add_argument(
+        "--t0",
+        default="2023-01-01T00:00:00Z",
+        help="Initial time (UTC ISO). ARCO ERA5 is only available before 2023-11-10.",
+    )
     p.add_argument("--nim-url", default="http://localhost:8000", help="NIM base URL.")
     p.add_argument(
         "--steps",
@@ -203,7 +292,7 @@ def main() -> None:
         "--input",
         type=Path,
         default=None,
-        help="Use this existing initial-condition .npy instead of downloading ERA5 (same format: float32, shape (1, 73, 721, 1440) or (1, C, H, W)).",
+        help="Use this existing initial-condition .npy instead of downloading ERA5 (same format: float32, shape (1, 1, 73, 721, 1440) or (1, C, H, W)).",
     )
     p.add_argument(
         "--no-verify",
@@ -215,6 +304,16 @@ def main() -> None:
         type=Path,
         default=None,
         help="Use this .npy as terminal (truth) state instead of downloading ERA5. Same format as forecast: (C, H, W) or (1, C, H, W). Use with --input to run with zero downloads.",
+    )
+    p.add_argument(
+        "--stream",
+        action="store_true",
+        help="Stream inference response and extract each time-step as it arrives (no forecast.tar written).",
+    )
+    p.add_argument(
+        "--plot",
+        action="store_true",
+        help="Save a simple forecast plot (first channel, lead 0/6/12/18h) to workdir/forecast_plot.png.",
     )
     args = p.parse_args()
 
@@ -247,17 +346,33 @@ def main() -> None:
         input_npy = workdir / "fcn_inputs.npy"
         save_fcn_input_npy(da0, input_npy)
 
-    # 2) Forecast via NIM
-    out_tar = workdir / "forecast.tar"
-    call_nim_infer(
-        nim_url=args.nim_url,
-        input_npy=input_npy,
-        input_time_utc=t0,
-        simulation_length=args.steps,
-        out_tar=out_tar,
-        timeout_s=args.timeout,
-    )
-    extract_tar_bytes(out_tar, out_dir)
+    # 2) Forecast via NIM (blocking or streaming). Normalize input to (1, 1, 73, 721, 1440) so old cached files work.
+    nim_input_path = workdir / "fcn_inputs_for_nim.npy"
+    arr = np.load(input_npy).astype(np.float32)
+    np.save(nim_input_path, ensure_nim_input_shape(arr))
+    if args.stream:
+        call_nim_infer_stream(
+            nim_url=args.nim_url,
+            input_npy=nim_input_path,
+            input_time_utc=t0,
+            simulation_length=args.steps,
+            out_dir=out_dir,
+            timeout_s=args.timeout,
+        )
+    else:
+        out_tar = workdir / "forecast.tar"
+        call_nim_infer(
+            nim_url=args.nim_url,
+            input_npy=nim_input_path,
+            input_time_utc=t0,
+            simulation_length=args.steps,
+            out_tar=out_tar,
+            timeout_s=args.timeout,
+        )
+        extract_tar_bytes(out_tar, out_dir)
+
+    if args.plot:
+        _save_forecast_plot(out_dir, workdir, args.steps)
 
     if args.no_verify:
         print(f"[done] outputs in: {workdir} (verification skipped)")
